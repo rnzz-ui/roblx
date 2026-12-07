@@ -199,7 +199,7 @@ local function makeButton(text, x, width, color, y)
 end
 
 local btnCopy   = makeButton("SALIN MAP", 12, 130, Color3.fromRGB(210, 100, 55), 360)
-local btnExport = makeButton("EXPORT .rbxlx", 150, 100, Color3.fromRGB(52, 52, 60), 360)
+local btnExport = makeButton("SIMPAN .rbxl", 150, 100, Color3.fromRGB(52, 52, 60), 360)
 local btnStop   = makeButton("STOP", 258, 30, Color3.fromRGB(52, 52, 60), 360)
 btnExport.Visible = false
 
@@ -675,8 +675,8 @@ local function serialize(prop, value)
 	elseif kind == "ColorSequence" then
 		push(('<ColorSequence name="%s"><keypoints>'):format(prop))
 		for _, kp in ipairs(value.Keypoints) do
-			push(('<Keypoint time="%s"><value><R>%s</R><G>%s</G><B>%s</B></value><envelope>%s</envelope></Keypoint>'):format(
-				kp.Time, kp.Value.R, kp.Value.G, kp.Value.B, kp.Envelope))
+			push(('<Keypoint time="%s"><value><R>%s</R><G>%s</G><B>%s</B></value></Keypoint>'):format(
+				kp.Time, kp.Value.R, kp.Value.G, kp.Value.B))
 		end
 		push("</keypoints></ColorSequence>")
 	elseif kind == "NumberRange" then
@@ -796,7 +796,7 @@ local function writeInstance(inst, depth)
 
 	for prop in pairs(list) do
 		local value = read(inst, prop)
-		if value ~= nil then serialize(prop, value) end
+		if value ~= nil then pcall(serialize, prop, value) end
 	end
 	local saved = scriptText[inst]
 	if saved and saved.isText then
@@ -863,6 +863,49 @@ local function saveFile(xml)
 		return "clipboard (" .. math.floor(#xml / 1024) .. " KB)"
 	end
 	return nil
+end
+
+local function moveFile(from, to)
+	if not readfile or not writefile then return false end
+	local ok, data = pcall(readfile, from)
+	if not ok or not data then return false end
+	local wrote = pcall(writefile, to, data)
+	if wrote and delfile then pcall(delfile, from) end
+	return wrote
+end
+
+local function newestPlace()
+	if not listfiles then return nil end
+	for _, name in ipairs(listfiles("")) do
+		if name:match("%.rbxl$") and (not isfile or isfile(name)) then return name end
+	end
+	return nil
+end
+
+-- pakai saveinstance bawaan executor: hasilnya .rbxl biner, satu file
+local function nativeSave(name)
+	local fn = rawget(_G, "saveinstance") or rawget(getfenv(0), "saveinstance")
+	if type(fn) ~= "function" then return false, "saveinstance() tidak tersedia di executor ini" end
+	if isfile and isfile(name) and delfile then pcall(delfile, name) end
+
+	local ok, err = pcall(fn, { FileName = name, ShowStatus = true, IgnoreList = {} })
+	if not ok then
+		pcall(fn, name)
+	end
+
+	for _ = 1, 40 do
+		if not isfile or isfile(name) then break end
+		task.wait(0.1)
+	end
+	if isfile and isfile(name) then
+		return true
+	end
+	-- sebagian versi menulis nama sendiri, ambil hasil terbaru
+	local fallback = newestPlace()
+	if fallback and fallback ~= name and moveFile(fallback, name) then
+		return true
+	end
+	return false, tostring(err)
 end
 
 -- ============================================================
@@ -937,34 +980,46 @@ local function run()
 		btnCopy.Text = "SALIN ULANG"
 		status.Text = "Selesai. " .. summary()
 
-		local files = 0
-		if writefile then
-			pcall(function()
-				if makefolder and isfolder and not isfolder("salinan_scripts") then makefolder("salinan_scripts") end
-			end)
-			for inst, data in pairs(scriptText) do
-				files += 1
-				local base = ("%03d_%s_%s"):format(files, inst.ClassName, data.name:gsub("[^%w%-_%. ]", "_"))
-				pcall(writefile, ("salinan_scripts/%s.%s"):format(base, data.isText and "lua" or "bytecode.txt"), data.text)
-			end
-		end
+		local stamp = os.date("%Y-%m-%d_%H-%M")
+		local name = ("salinan_map_%s.rbxl"):format(stamp)
+		setProgress(1, 1, "menulis file .rbxl...")
 
-		local xml = buildXML(root, lightingFolder, terrain)
-		local path = saveFile(xml)
-		local manifest = {}
-		for asset, uses in pairs(assets) do
-			table.insert(manifest, ("%s\t%d"):format(asset, uses))
-		end
-		if writefile then
-			pcall(writefile, "salinan_map_assets.txt", table.concat(manifest, "\n"))
-		end
-
-		btnExport.Visible = false
-		if path then
-			status.Text = ("Beres. File: %s\nAsset unik: %d | Script: %d (%d file)\nPart: %d | GUI: %d | FX: %d"):format(
-				path, #manifest, stats.scripts, files, stats.parts, stats.gui, stats.fx)
+		local saved, saveErr = nativeSave(name)
+		local path, kind = nil, nil
+		if saved then
+			path, kind = name, "rbxl"
 		else
-			status.Text = "Map tersalin di Workspace, tapi writefile tidak ada. Export manual tidak tersedia."
+			-- fallback tanpa saveinstance: file XML (.rbxlx) + dump source
+			local files = 0
+			if writefile then
+				pcall(function()
+					if makefolder and isfolder and not isfolder("salinan_scripts") then makefolder("salinan_scripts") end
+				end)
+				for inst, data in pairs(scriptText) do
+					files += 1
+					local base = ("%03d_%s_%s"):format(files, inst.ClassName, data.name:gsub("[^%w%-_%. ]", "_"))
+					pcall(writefile, ("salinan_scripts/%s.%s"):format(base, data.isText and "lua" or "bytecode.txt"), data.text)
+				end
+			end
+			local xml = buildXML(root, lightingFolder, terrain)
+			path, kind = saveFile(xml), "rbxlx"
+			note("saveinstance gagal (" .. tostring(saveErr) .. "), pakai .rbxlx")
+		end
+
+		local size = ""
+		if path and getfilesize and isfile and isfile(path) then
+			local okSize, bytes = pcall(getfilesize, path)
+			if okSize and tonumber(bytes) then size = (" (%.1f MB)"):format(bytes / 1048576) end
+		end
+
+		if path then
+			status.Text = ("Beres: %s%s\nScript: %d | Part: %d | GUI: %d | FX: %d"):format(
+				path, size, stats.scripts, stats.parts, stats.gui, stats.fx)
+			if kind == "rbxlx" then
+				status.Text = status.Text .. "\n(format XML; buka di Studio lalu Save As .rbxl)"
+			end
+		else
+			status.Text = "Map tersalin di Workspace, tapi file tidak bisa ditulis. Salin manual lewat Studio."
 		end
 	end)
 
